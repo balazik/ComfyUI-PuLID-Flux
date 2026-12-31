@@ -200,7 +200,7 @@ class Attention(nn.Module):
             ro_k_t = self.rope(k_t)
             k = torch.cat((k[:, :, :1, :], ro_k_t), -2).type_as(v)
 
-        if self.xattn:
+        if self.xattn and XFORMERS_IS_AVAILBLE and q.device.type == "cuda":
             q = q.permute(0, 2, 1, 3)   # B, num_heads, N, C -> B, N, num_heads, C
             k = k.permute(0, 2, 1, 3)
             v = v.permute(0, 2, 1, 3)
@@ -211,9 +211,17 @@ class Attention(nn.Module):
                 scale=self.scale,
                 )
             x = x.reshape(B, N, -1)
-            x = self.inner_attn_ln(x)
-            x = self.proj(x)
-            x = self.proj_drop(x)
+        elif (self.xattn and hasattr(F, "scaled_dot_product_attention")
+              and self.relative_position_bias_table is None
+              and rel_pos_bias is None and attn_mask is None):
+            # Native SDPA expects (batch, heads, tokens, channels), unlike xformers.
+            # Keep the existing explicit attention below for masks / relative biases.
+            # Fold custom qk_scale into Q to keep SDPA's default scale. This
+            # also avoids custom-scale graph-cache issues on some MPS builds.
+            q = q * (self.scale * math.sqrt(q.shape[-1]))
+            x = F.scaled_dot_product_attention(
+                q, k, v, dropout_p=self.xattn_drop if self.training else 0.0,
+            ).transpose(1, 2).reshape(B, N, -1)
         else:
             q = q * self.scale
             attn = (q @ k.transpose(-2, -1))
@@ -237,9 +245,9 @@ class Attention(nn.Module):
             attn = self.attn_drop(attn)
 
             x = (attn @ v).transpose(1, 2).reshape(B, N, -1)
-            x = self.inner_attn_ln(x)
-            x = self.proj(x)
-            x = self.proj_drop(x)
+        x = self.inner_attn_ln(x)
+        x = self.proj(x)
+        x = self.proj_drop(x)
         return x
 
 
@@ -374,7 +382,7 @@ class EVAVisionTransformer(nn.Module):
                  pt_hw_seq_len=16, intp_freq=False, naiveswiglu=False, subln=False):
         super().__init__()
 
-        if not XFORMERS_IS_AVAILBLE:
+        if not XFORMERS_IS_AVAILBLE and not hasattr(F, "scaled_dot_product_attention"):
             xattn = False
 
         self.image_size = img_size

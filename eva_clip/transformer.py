@@ -195,7 +195,7 @@ class Attention(nn.Module):
     def forward(self, x, attn_mask: Optional[torch.Tensor] = None):
         L, N, C = x.shape
         q, k, v = F.linear(x, self.in_proj_weight, self.in_proj_bias).chunk(3, dim=-1)
-        if self.xattn:
+        if self.xattn and xops is not None and q.device.type == "cuda":
             q = q.contiguous().view(L, N, self.num_heads, -1).transpose(0, 1)
             k = k.contiguous().view(L, N, self.num_heads, -1).transpose(0, 1)
             v = v.contiguous().view(L, N, self.num_heads, -1).transpose(0, 1)
@@ -206,6 +206,14 @@ class Attention(nn.Module):
                 scale=self.scale if self.logit_scale is None else None,
                 attn_bias=xops.LowerTriangularMask() if attn_mask is not None else None,
                 )
+        elif (self.xattn and hasattr(F, "scaled_dot_product_attention")
+              and self.logit_scale is None and self.head_scale is None and attn_mask is None):
+            q = q.reshape(L, N, self.num_heads, -1).permute(1, 2, 0, 3)
+            k = k.reshape(L, N, self.num_heads, -1).permute(1, 2, 0, 3)
+            v = v.reshape(L, N, self.num_heads, -1).permute(1, 2, 0, 3)
+            x = F.scaled_dot_product_attention(
+                q, k, v, dropout_p=self.xattn_drop if self.training else 0.0,
+            ).transpose(1, 2)
         else:
             q = q.contiguous().view(L, N * self.num_heads, -1).transpose(0, 1)
             k = k.contiguous().view(L, N * self.num_heads, -1).transpose(0, 1)
@@ -288,7 +296,7 @@ class CustomAttention(nn.Module):
         N_q, B_q, C_q = q.shape
         N_k, B_k, C_k = k.shape
         N_v, B_v, C_v = v.shape
-        if self.xattn:
+        if self.xattn and xops is not None and q.device.type == "cuda":
             # B, N, C -> B, N, num_heads, C
             q = q.permute(1, 0, 2).reshape(B_q, N_q, self.num_heads, -1)
             k = k.permute(1, 0, 2).reshape(B_k, N_k, self.num_heads, -1)
@@ -300,6 +308,14 @@ class CustomAttention(nn.Module):
                 scale=self.scale if self.logit_scale is None else None,
                 attn_bias=xops.LowerTriangularMask() if attn_mask is not None else None
                 )
+        elif (self.xattn and hasattr(F, "scaled_dot_product_attention")
+              and self.logit_scale is None and self.head_scale is None and attn_mask is None):
+            q = q.reshape(N_q, B_q, self.num_heads, -1).permute(1, 2, 0, 3)
+            k = k.reshape(N_k, B_k, self.num_heads, -1).permute(1, 2, 0, 3)
+            v = v.reshape(N_v, B_v, self.num_heads, -1).permute(1, 2, 0, 3)
+            x = F.scaled_dot_product_attention(
+                q, k, v, dropout_p=self.xattn_drop if self.training else 0.0,
+            ).transpose(1, 2)
         else:
             # B*H, L, C
             q = q.contiguous().view(N_q, B_q * self.num_heads, -1).transpose(0, 1)
